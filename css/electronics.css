@@ -1,0 +1,201 @@
+/* --------------------------------------------------------------------------
+   ZILD — ELECTRONICS PAGE
+   Page-specific styles only. Shared site styles remain in styles.css.
+   -------------------------------------------------------------------------- */
+
+.electronics-hero {
+  background:
+    radial-gradient(circle at 88% 20%, rgba(209, 58, 23, 0.08), transparent 28%),
+    linear-gradient(135deg, #f7f7f5 0%, #ffffff 62%, #f1f1ef 100%);
+  border-bottom: 1px solid var(--line);
+}
+
+.electronics-hero .page-hero__text {
+  max-width: 62ch;
+}
+
+.electronics-section {
+  padding-top: 30px;
+}
+
+.electronics-heading {
+  align-items: end;
+  margin-top: 34px;
+}
+
+.electronics-count {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  color: var(--gray-600);
+  font-size: 0.65rem;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+}
+
+.electronics-product {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: #fff;
+}
+
+.electronics-product__visual {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 300px;
+  padding: 38px 24px;
+  background:
+    radial-gradient(circle at 50% 52%, #ffffff 0%, #f7f7f5 48%, #ececea 100%);
+}
+
+.electronics-product__visual picture {
+  display: block;
+  width: min(100%, 430px);
+}
+
+.electronics-product__visual img {
+  display: block;
+  width: 100%;
+  max-height: 440px;
+  object-fit: contain;
+  filter: drop-shadow(0 22px 24px rgba(0, 0, 0, 0.12));
+}
+
+.electronics-product__label {
+  position: absolute;
+  top: 20px;
+  left: 20px;
+  padding: 6px 9px;
+  background: var(--ink);
+  color: #fff;
+  font-size: 0.62rem;
+  font-weight: 800;
+  letter-spacing: 0.15em;
+}
+
+.electronics-product__details {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 30px 24px 34px;
+}
+
+.electronics-product__category {
+  color: var(--gray-500);
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+}
+
+.electronics-product__title {
+  max-width: 17ch;
+  margin-top: 12px;
+  font-size: clamp(1.7rem, 4vw, 2.7rem);
+  line-height: 1.12;
+}
+
+.electronics-product__description {
+  max-width: 54ch;
+  margin-top: 16px;
+  color: var(--gray-600);
+  font-size: 0.96rem;
+  line-height: 1.75;
+}
+
+.electronics-product__facts {
+  display: grid;
+  width: 100%;
+  gap: 0;
+  margin-top: 28px;
+  border-top: 1px solid var(--line);
+}
+
+.electronics-fact {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.electronics-fact__label {
+  color: var(--gray-500);
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.electronics-fact strong {
+  font-size: 0.9rem;
+  font-weight: 700;
+}
+
+.electronics-product__cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-width: 220px;
+  margin-top: 26px;
+}
+
+.electronics-product__note {
+  margin-top: 10px;
+  color: var(--gray-500);
+  font-size: 0.76rem;
+  line-height: 1.55;
+}
+
+.electronics-disclosure {
+  max-width: 85ch;
+  margin-top: 20px;
+  color: var(--gray-500);
+  font-size: 0.76rem;
+  line-height: 1.65;
+}
+
+@media (min-width: 760px) {
+  .electronics-product {
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  }
+
+  .electronics-product__visual {
+    min-height: 560px;
+    padding: 56px 34px;
+  }
+
+  .electronics-product__visual picture {
+    width: min(100%, 500px);
+  }
+
+  .electronics-product__visual img {
+    width: 100%;
+    max-height: 500px;
+  }
+
+  .electronics-product__details {
+    justify-content: center;
+    padding: 48px clamp(28px, 5vw, 68px);
+  }
+}
+
+@media (max-width: 479px) {
+  .electronics-count {
+    margin-top: 14px;
+  }
+
+  .electronics-product__visual {
+    min-height: 260px;
+  }
+
+  .electronics-product__details {
+    padding: 26px 20px 28px;
+  }
+}

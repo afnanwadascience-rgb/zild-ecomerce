@@ -22,6 +22,16 @@
     if (root) root.hidden = true;
     if (missing) missing.hidden = false;
     document.title = "Product not found | " + SITE_CONFIG.brandName;
+
+    // A missing product URL should not appear in search results.
+    let robots = document.querySelector('meta[name="robots"]');
+    if (!robots) {
+      robots = document.createElement("meta");
+      robots.name = "robots";
+      document.head.appendChild(robots);
+    }
+    robots.content = "noindex, follow";
+
     M.applyConfig(document);
     M.initMessengerLinks(document);
     M.initSocialLinks(document);
@@ -43,10 +53,26 @@
   /* ---------------------------------------------------------------- setting */
   document.title = product.name + " | " + SITE_CONFIG.brandName + " — " + SITE_CONFIG.tagline;
 
+  const productUrl =
+    "https://zildclothing.netlify.app/product.html?id=" + encodeURIComponent(product.id);
   const metaDesc = document.querySelector('meta[name="description"]');
   if (metaDesc && product.shortDescription) metaDesc.setAttribute("content", product.shortDescription);
   const ogTitle = document.querySelector('meta[property="og:title"]');
   if (ogTitle) ogTitle.setAttribute("content", product.name + " | " + SITE_CONFIG.brandName);
+  const ogDescription = document.querySelector('meta[property="og:description"]');
+  if (ogDescription) {
+    ogDescription.setAttribute("content", product.shortDescription || product.description || product.name);
+  }
+  const canonical = document.querySelector('link[rel="canonical"]');
+  if (canonical) canonical.setAttribute("href", productUrl);
+  const ogUrl = document.querySelector('meta[property="og:url"]');
+  if (ogUrl) ogUrl.setAttribute("content", productUrl);
+  const twitterTitle = document.querySelector('meta[name="twitter:title"]');
+  if (twitterTitle) twitterTitle.setAttribute("content", product.name + " | " + SITE_CONFIG.brandName);
+  const twitterDescription = document.querySelector('meta[name="twitter:description"]');
+  if (twitterDescription) {
+    twitterDescription.setAttribute("content", product.shortDescription || product.description || product.name);
+  }
 
   /* ------------------------------------------------------------- breadcrumb */
   const bc = document.getElementById("bc-current");

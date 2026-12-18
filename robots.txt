@@ -1,5 +1,4 @@
 User-agent: *
 Allow: /
 
-# Replace the domain below with your real domain, then commit.
-# Sitemap: https://madaclothing.vercel.app/sitemap.xml
+Sitemap: https://zildclothing.netlify.app/sitemap.xml

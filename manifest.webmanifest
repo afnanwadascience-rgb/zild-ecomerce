@@ -1,7 +1,7 @@
 {
   "name": "ZILD Streetwear",
   "short_name": "ZILD",
-  "description": "ZILD Streetwear — modern T-shirts. Browse the collection and order through Messenger.",
+  "description": "ZILD — T-shirts, selected books and electronics. Browse products and partner listings.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

@@ -81,6 +81,7 @@ const SITE_CONFIG = {
     { label: "Home", href: "index.html", key: "home" },
     { label: "Shop", href: "shop.html", key: "shop" },
     { label: "Books", href: "books.html", key: "books" },
+    { label: "Electronics", href: "electronics.html", key: "electronics" },
     { label: "About", href: "about.html", key: "about" },
     { label: "How to Order", href: "how-to-order.html", key: "how-to-order" },
     { label: "FAQ", href: "faq.html", key: "faq" },

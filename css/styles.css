@@ -566,6 +566,32 @@ dd {
   }
 }
 
+/* Keep the expanded eight-link navigation comfortable on smaller desktops. */
+@media (min-width: 960px) and (max-width: 1199px) {
+  .header-inner {
+    gap: 8px;
+  }
+
+  .nav-desktop {
+    flex: 1;
+    justify-content: center;
+    gap: clamp(7px, 0.9vw, 12px);
+  }
+
+  .nav-desktop a {
+    font-size: 0.62rem;
+    letter-spacing: 0.055em;
+  }
+
+  .brand__tagline {
+    display: none;
+  }
+
+  .header-cta {
+    padding-inline: 10px;
+  }
+}
+
 /* --------------------------------------------------------------------------
    6. HERO
    -------------------------------------------------------------------------- */

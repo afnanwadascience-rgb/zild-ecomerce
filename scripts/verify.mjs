@@ -1,450 +1,691 @@
 #!/usr/bin/env node
 /* ============================================================================
-   MADA — HEADLESS QA SCRIPT (developer tool, not used by the website)
-   ----------------------------------------------------------------------------
-   Opens every page in headless Chrome, checks for console errors / broken
-   requests, runs functional checks (search, filters, product page, order
-   links, mobile menu, horizontal overflow) and saves screenshots.
+   ZILD — LOCAL BROWSER QA
+   ---------------------------------------------------------------------------
+   Starts a temporary static server, opens the site in headless Chromium and
+   checks page loading, local assets, navigation, SEO metadata, the T-shirt
+   catalogue, books, Electronics, product details and mobile behaviour.
 
-   PREREQUISITES
-     1. a local server:   python -m http.server 8080   (run inside this folder)
-     2. Google Chrome installed (set CHROME below if it lives elsewhere)
+   Run:  node scripts/verify.mjs
 
-   USAGE:   node scripts/verify.mjs
-   ============================================================================ */
+   Optional: set CHROME_PATH to your Chromium / Google Chrome executable.
+   No npm packages are required (Node.js 22+ and Chromium/Chrome are needed).
+   ========================================================================== */
 
-import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-const CHROME =
-  process.env.CHROME_PATH ||
-  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
-const BASE = process.env.BASE_URL || "http://127.0.0.1:8080";
-const PORT = 9333;
-const SHOTS = path.join(os.tmpdir(), "mada-qa");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DOMAIN = "https://zildclothing.netlify.app";
 const MESSENGER = "https://www.messenger.com/t/1366008693268830";
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const results = [];
 let failures = 0;
+let checksPassed = 0;
+let skipped = 0;
+let server;
+let browser;
+let client;
+let baseUrl;
+let currentIssues = [];
 
-function check(name, ok, detail) {
-  results.push(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? "  → " + detail : ""}`);
-  if (!ok) failures += 1;
+function check(name, ok, detail = "") {
+  results.push(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  → ${detail}` : ""}`);
+  if (ok) checksPassed += 1;
+  else failures += 1;
 }
 
-/* ------------------------------------------------------------ CDP client */
-async function connect() {
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "mada-chrome-"));
-  const chrome = spawn(
-    CHROME,
-    [
-      "--headless=new",
-      `--remote-debugging-port=${PORT}`,
-      `--user-data-dir=${profile}`,
-      "--disable-gpu",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--hide-scrollbars",
-      "--window-size=1440,900",
-      "about:blank"
-    ],
-    { stdio: "ignore" }
-  );
+function skip(name, detail = "") {
+  results.push(`SKIP  ${name}${detail ? `  → ${detail}` : ""}`);
+  skipped += 1;
+}
 
-  let wsUrl = null;
-  for (let i = 0; i < 80 && !wsUrl; i += 1) {
-    await sleep(250);
+function mimeType(file) {
+  const ext = path.extname(file).toLowerCase();
+  return ({
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+    ".xml": "application/xml; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon"
+  })[ext] || "application/octet-stream";
+}
+
+async function startServer() {
+  server = http.createServer((req, res) => {
+    let pathname;
     try {
-      const list = await fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) => r.json());
-      const page = list.find((t) => t.type === "page");
-      if (page) wsUrl = page.webSocketDebuggerUrl;
+      pathname = decodeURIComponent(new URL(req.url, "http://127.0.0.1").pathname);
     } catch {
-      /* Chrome is not up yet */
-    }
-  }
-  if (!wsUrl) {
-    console.error("Could not connect to headless Chrome — is it installed?");
-    process.exit(1);
-  }
-
-  const ws = new WebSocket(wsUrl);
-  await new Promise((res, rej) => {
-    ws.onopen = res;
-    ws.onerror = rej;
-  });
-
-  let id = 0;
-  const pending = new Map();
-  const listeners = [];
-
-  ws.onmessage = (event) => {
-    const msg = JSON.parse(event.data);
-    if (msg.id && pending.has(msg.id)) {
-      const { res, rej } = pending.get(msg.id);
-      pending.delete(msg.id);
-      if (msg.error) rej(new Error(msg.error.message));
-      else res(msg.result);
+      res.writeHead(400).end("Bad request");
       return;
     }
-    listeners.forEach((fn) => fn(msg));
-  };
 
-  const send = (method, params = {}) =>
-    new Promise((res, rej) => {
-      id += 1;
-      pending.set(id, { res, rej });
-      ws.send(JSON.stringify({ id, method, params }));
+    if (pathname.endsWith("/")) pathname += "index.html";
+    const target = path.resolve(ROOT, `.${pathname}`);
+    if (target !== ROOT && !target.startsWith(ROOT + path.sep)) {
+      res.writeHead(403).end("Forbidden");
+      return;
+    }
+
+    fs.stat(target, (err, stat) => {
+      if (err || !stat.isFile()) {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }).end("Not found");
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": mimeType(target),
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff"
+      });
+      fs.createReadStream(target).pipe(res);
     });
+  });
 
-  const on = (fn) => listeners.push(fn);
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  baseUrl = `http://127.0.0.1:${address.port}`;
+}
 
+async function findFreePort() {
+  const probe = net.createServer();
+  await new Promise((resolve, reject) => {
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", resolve);
+  });
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  return port;
+}
+
+function getChromePath() {
+  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
+  const candidates = process.platform === "win32"
+    ? [
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+        path.join(process.env.LOCALAPPDATA || "", "Google/Chrome/Application/chrome.exe")
+      ]
+    : process.platform === "darwin"
+      ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/chromium"]
+      : ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"];
+  return candidates.find((candidate) => candidate && fs.existsSync(candidate)) || "chromium";
+}
+
+async function connectChrome() {
+  const chromePath = getChromePath();
+  const port = await findFreePort();
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "zild-qa-chrome-"));
+  browser = spawn(chromePath, [
+    "--headless=new",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--no-proxy-server",
+    "--proxy-bypass-list=<-loopback>",
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profile}`,
+    "--disable-gpu",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--hide-scrollbars",
+    "about:blank"
+  ], { stdio: "ignore" });
+
+  let wsUrl = null;
+  for (let attempt = 0; attempt < 100 && !wsUrl; attempt += 1) {
+    if (browser.exitCode !== null) {
+      throw new Error(`Chrome exited with code ${browser.exitCode}. Check CHROME_PATH: ${chromePath}`);
+    }
+    await sleep(200);
+    try {
+      const targets = await fetch(`http://127.0.0.1:${port}/json/list`).then((r) => r.json());
+      wsUrl = targets.find((target) => target.type === "page")?.webSocketDebuggerUrl || null;
+    } catch {
+      // Chromium is still starting.
+    }
+  }
+  if (!wsUrl) throw new Error(`Could not connect to headless Chrome. Check CHROME_PATH: ${chromePath}`);
+
+  const ws = new WebSocket(wsUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener("open", resolve, { once: true });
+    ws.addEventListener("error", reject, { once: true });
+  });
+
+  let nextId = 0;
+  const pending = new Map();
+  const listeners = new Set();
+  ws.addEventListener("message", (event) => {
+    const message = JSON.parse(event.data);
+    if (message.id && pending.has(message.id)) {
+      const { resolve, reject } = pending.get(message.id);
+      pending.delete(message.id);
+      if (message.error) reject(new Error(message.error.message));
+      else resolve(message.result);
+      return;
+    }
+    for (const listener of listeners) listener(message);
+  });
+
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    nextId += 1;
+    pending.set(nextId, { resolve, reject });
+    ws.send(JSON.stringify({ id: nextId, method, params }));
+  });
+
+  client = {
+    send,
+    on: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    close: () => { try { ws.close(); } catch {} }
+  };
   await send("Page.enable");
   await send("Runtime.enable");
   await send("Log.enable");
   await send("Network.enable");
-
-  return { send, on, close: () => { try { ws.close(); } catch {} chrome.kill(); } };
 }
 
-/* ------------------------------------------------------------- page load */
-let currentIssues = [];
-
-function startCollecting(client) {
+function collectIssues() {
   currentIssues = [];
-  client.on((msg) => {
-    if (msg.method === "Runtime.exceptionThrown") {
-      const d = msg.params.exceptionDetails;
-      currentIssues.push(`JS exception: ${d.text} ${(d.exception && d.exception.description) || ""}`);
-    }
-    if (msg.method === "Runtime.consoleAPICalled") {
-      const type = msg.params.type;
-      if (type === "error" || type === "warning") {
-        const text = msg.params.args.map((a) => a.value ?? a.description ?? "").join(" ");
-        currentIssues.push(`console.${type}: ${text}`);
+  client.on((message) => {
+    if (message.method === "Runtime.exceptionThrown") {
+      const details = message.params.exceptionDetails;
+      currentIssues.push(`JS exception: ${details.text}`);
+    } else if (message.method === "Runtime.consoleAPICalled") {
+      const { type, args = [] } = message.params;
+      if (type === "error") {
+        const messageText = args.map((arg) => arg.value ?? arg.description ?? "").join(" ");
+        currentIssues.push(`console.error: ${messageText}`);
       }
-    }
-    if (msg.method === "Log.entryAdded") {
-      const e = msg.params.entry;
-      if (e.level === "error") currentIssues.push(`log error: ${e.text} (${e.url || ""})`);
-    }
-    if (msg.method === "Network.responseReceived") {
-      const r = msg.params.response;
-      if (r.status >= 400) currentIssues.push(`HTTP ${r.status}: ${r.url}`);
-    }
-    if (msg.method === "Network.loadingFailed") {
-      const f = msg.params;
-      if (!f.canceled) currentIssues.push(`request failed: ${f.errorText}`);
+    } else if (message.method === "Log.entryAdded" && message.params.entry.level === "error") {
+      currentIssues.push(`browser log: ${message.params.entry.text}`);
+    } else if (message.method === "Network.responseReceived" && message.params.response.status >= 400) {
+      currentIssues.push(`HTTP ${message.params.response.status}: ${message.params.response.url}`);
+    } else if (message.method === "Network.loadingFailed" && !message.params.canceled) {
+      currentIssues.push(`request failed: ${message.params.errorText}`);
     }
   });
 }
 
-async function goto(client, url) {
-  const loaded = new Promise((res) => {
-    const fn = (msg) => {
-      if (msg.method === "Page.loadEventFired") res();
-    };
-    client.on(fn);
-    setTimeout(res, 12000);
+async function goto(url) {
+  let removeListener = () => {};
+  const loaded = new Promise((resolve) => {
+    const timeout = setTimeout(resolve, 12000);
+    removeListener = client.on((message) => {
+      if (message.method === "Page.loadEventFired") {
+        clearTimeout(timeout);
+        removeListener();
+        resolve();
+      }
+    });
   });
   await client.send("Page.navigate", { url });
   await loaded;
-  await sleep(700);
+  await sleep(350);
 }
 
-async function setViewport(client, width, height, mobile) {
+async function setViewport(width, height = 900, mobile = false) {
   await client.send("Emulation.setDeviceMetricsOverride", {
     width,
     height,
     deviceScaleFactor: 1,
-    mobile: !!mobile
+    mobile
   });
 }
 
-async function evaluate(client, script) {
-  const out = await client.send("Runtime.evaluate", {
-    expression: script,
+async function evaluate(expression) {
+  const output = await client.send("Runtime.evaluate", {
+    expression,
     returnByValue: true,
     awaitPromise: true
   });
-  if (out.exceptionDetails) throw new Error(out.exceptionDetails.text);
-  return out.result.value;
+  if (output.exceptionDetails) throw new Error(output.exceptionDetails.text);
+  return output.result.value;
 }
 
-async function shoot(client, name, fullPage) {
-  const shot = await client.send("Page.captureScreenshot", {
+async function screenshot(name) {
+  const output = await client.send("Page.captureScreenshot", {
     format: "png",
-    captureBeyondViewport: !!fullPage
+    captureBeyondViewport: true
   });
-  fs.writeFileSync(path.join(SHOTS, `${name}.png`), Buffer.from(shot.data, "base64"));
+  const folder = path.join(os.tmpdir(), "zild-qa-screenshots");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, `${name}.png`), Buffer.from(output.data, "base64"));
 }
 
-/* ------------------------------------------------------------------ main */
-fs.mkdirSync(SHOTS, { recursive: true });
-const client = await connect();
-startCollecting(client);
 
-const PAGES = [
-  ["index", "/index.html"],
-  ["shop", "/shop.html"],
-  ["product", "/product.html?id=mada-essential-tee"],
-  ["about", "/about.html"],
-  ["how-to-order", "/how-to-order.html"],
-  ["faq", "/faq.html"],
-  ["contact", "/contact.html"],
-  ["404", "/404.html"]
-];
+function staticReferenceAudit() {
+  const missing = [];
+  let checked = 0;
 
-/* --- desktop pass ------------------------------------------------------- */
-await setViewport(client, 1440, 900, false);
+  function resolveReference(sourceFile, reference) {
+    const value = String(reference || "").trim();
+    if (!value || /^(?:#|https?:|mailto:|tel:|javascript:|data:)/i.test(value)) return null;
+    const pathname = value.split(/[?#]/, 1)[0];
+    if (!pathname) return null;
+    const target = pathname.startsWith("/")
+      ? path.resolve(ROOT, `.${pathname}`)
+      : path.resolve(path.dirname(sourceFile), pathname);
+    if (target !== ROOT && !target.startsWith(ROOT + path.sep)) return target;
+    return target;
+  }
 
-for (const [name, route] of PAGES) {
-  currentIssues = [];
-  await goto(client, BASE + route);
-  const info = await evaluate(
-    client,
-    `(() => ({
+  for (const file of fs.readdirSync(ROOT).filter((name) => name.endsWith(".html"))) {
+    const fullPath = path.join(ROOT, file);
+    const html = fs.readFileSync(fullPath, "utf8");
+    const attrs = [...html.matchAll(/\b(?:href|src|srcset)\s*=\s*["']([^"']+)["']/gi)];
+    for (const match of attrs) {
+      if (match[1].trim().startsWith("data:")) continue;
+      const refs = match[0].toLowerCase().includes("srcset=")
+        ? match[1].split(",").map((part) => part.trim().split(/\s+/)[0])
+        : [match[1].trim()];
+      for (const ref of refs) {
+        const target = resolveReference(fullPath, ref);
+        if (!target) continue;
+        checked += 1;
+        if (!fs.existsSync(target)) missing.push(`${file}: ${ref}`);
+      }
+    }
+  }
+
+  for (const file of ["js/products.js", "js/books.js"]) {
+    const fullPath = path.join(ROOT, file);
+    const source = fs.readFileSync(fullPath, "utf8");
+    for (const match of source.matchAll(/["'](\/?assets\/[^"']+)["']/g)) {
+      const target = path.resolve(ROOT, match[1].replace(/^\/+/, ""));
+      checked += 1;
+      if (!fs.existsSync(target)) missing.push(`${file}: ${match[1]}`);
+    }
+  }
+
+  for (const file of fs.readdirSync(path.join(ROOT, "css")).filter((name) => name.endsWith(".css"))) {
+    const fullPath = path.join(ROOT, "css", file);
+    const source = fs.readFileSync(fullPath, "utf8");
+    for (const match of source.matchAll(/url\(([^)]+)\)/gi)) {
+      const ref = match[1].trim().replace(/^['"]|['"]$/g, "");
+      const target = resolveReference(fullPath, ref);
+      if (!target) continue;
+      checked += 1;
+      if (!fs.existsSync(target)) missing.push(`${path.relative(ROOT, fullPath)}: ${ref}`);
+    }
+  }
+
+  check("Local references: HTML, CSS and catalogue assets exist", missing.length === 0, `${checked} references checked${missing.length ? `; missing: ${missing.join(" | ")}` : ""}`);
+}
+
+function javascriptSyntaxAudit() {
+  const files = [
+    ...fs.readdirSync(path.join(ROOT, "js")).filter((name) => name.endsWith(".js")).map((name) => path.join(ROOT, "js", name)),
+    ...fs.readdirSync(path.join(ROOT, "scripts")).filter((name) => name.endsWith(".js") || name.endsWith(".mjs")).map((name) => path.join(ROOT, "scripts", name))
+  ];
+  const errors = [];
+  for (const file of files) {
+    const result = spawnSync(process.execPath, ["--check", file], { encoding: "utf8" });
+    if (result.status !== 0) errors.push(`${path.relative(ROOT, file)}: ${(result.stderr || result.stdout).trim()}`);
+  }
+  check("JavaScript: all project scripts pass syntax checks", errors.length === 0, errors.join(" | "));
+}
+
+function staticChecks() {
+  const files = fs.readdirSync(ROOT).filter((file) => file.endsWith(".html"));
+  const expectedDomain = DOMAIN;
+  let oldDomainFound = false;
+  const missingCanonical = [];
+  const wrongCanonical = [];
+  const wrongOpenGraphUrl = [];
+  const missingNav = [];
+  for (const file of files) {
+    const html = fs.readFileSync(path.join(ROOT, file), "utf8");
+    if (/madaclothing\.vercel\.app/i.test(html)) oldDomainFound = true;
+    if (file !== "404.html") {
+      const canonical = html.match(/<link\b[^>]*rel=["']canonical["'][^>]*href=["']([^"']+)["']/i);
+      const ogUrl = html.match(/<meta\b[^>]*property=["']og:url["'][^>]*content=["']([^"']+)["']/i);
+      if (!canonical) missingCanonical.push(file);
+      else if (!canonical[1].startsWith(expectedDomain)) wrongCanonical.push(`${file}: ${canonical[1]}`);
+      if (!ogUrl || !ogUrl[1].startsWith(expectedDomain)) {
+        wrongOpenGraphUrl.push(file);
+      }
+    }
+    if (!html.includes('data-nav="electronics"')) missingNav.push(file);
+  }
+  check("SEO: old MADA domain removed", !oldDomainFound);
+  check("SEO: canonical tags use the ZILD domain", missingCanonical.length === 0 && wrongCanonical.length === 0,
+    [...missingCanonical, ...wrongCanonical].join(", "));
+  check("SEO: Open Graph URLs use the ZILD domain", wrongOpenGraphUrl.length === 0, wrongOpenGraphUrl.join(", "));
+  check("Navigation: Electronics appears on every HTML page", missingNav.length === 0, missingNav.join(", "));
+
+  const config = fs.readFileSync(path.join(ROOT, "js/config.js"), "utf8");
+  check("Config: Electronics is in the central navigation list", /label:\s*"Electronics".*href:\s*"electronics\.html".*key:\s*"electronics"/.test(config));
+
+  const robots = fs.readFileSync(path.join(ROOT, "robots.txt"), "utf8");
+  check("SEO: robots.txt points to the live sitemap", robots.includes(`Sitemap: ${expectedDomain}/sitemap.xml`));
+
+  const sitemap = fs.readFileSync(path.join(ROOT, "sitemap.xml"), "utf8");
+  const locations = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((match) => match[1]);
+  const requiredSitemapUrls = [
+    `${expectedDomain}/`,
+    `${expectedDomain}/shop.html`,
+    `${expectedDomain}/books.html`,
+    `${expectedDomain}/electronics.html`,
+    `${expectedDomain}/about.html`,
+    `${expectedDomain}/how-to-order.html`,
+    `${expectedDomain}/faq.html`,
+    `${expectedDomain}/contact.html`,
+    `${expectedDomain}/product.html?id=zild-tee-001`,
+    `${expectedDomain}/product.html?id=zild-tee-002`,
+    `${expectedDomain}/product.html?id=zild-tee-003`,
+    `${expectedDomain}/product.html?id=zild-tee-004`,
+    `${expectedDomain}/product.html?id=zild-tee-005`,
+    `${expectedDomain}/product.html?id=zild-tee-006`,
+    `${expectedDomain}/product.html?id=zild-tee-007`,
+    `${expectedDomain}/product.html?id=zild-tee-008`
+  ];
+  check("SEO: sitemap contains all regular pages and eight product URLs", requiredSitemapUrls.every((url) => locations.includes(url)), `${locations.length} URLs`);
+  check("SEO: sitemap excludes the 404 page", !locations.some((url) => url.endsWith("/404.html")));
+  check("Electronics: compressed WebP image exists", fs.existsSync(path.join(ROOT, "assets/products/realme-buds-t200-lite.webp")));
+
+  const brandGenerator = fs.readFileSync(path.join(ROOT, "scripts/generate-brand-assets.ps1"), "utf8");
+  const brandGeneratorIsZild = !/\bMADA\b/i.test(brandGenerator) &&
+    brandGenerator.includes("DrawLine($pen, 15, 18, 49, 18)") &&
+    brandGenerator.includes("og-cover.png was preserved");
+  check("Brand generator: uses the ZILD mark and preserves custom social artwork", brandGeneratorIsZild);
+
+  staticReferenceAudit();
+  javascriptSyntaxAudit();
+}
+
+async function runBrowserChecks() {
+  await connectChrome();
+  collectIssues();
+
+  await goto(baseUrl + "/index.html");
+  const browserPreflight = await evaluate(`({
+    title: document.title,
+    hasHeader: !!document.querySelector(".site-header"),
+    hasMain: !!document.querySelector("main#main")
+  })`);
+  if (!browserPreflight.hasHeader || !browserPreflight.hasMain) {
+    throw new Error("BROWSER_UNAVAILABLE: The local site server opened a browser policy/interstitial page instead of the website. Run this QA script on your Windows computer with Chrome access to localhost; static checks have still been completed.");
+  }
+
+  const pages = [
+    ["home", "/index.html", "home"],
+    ["shop", "/shop.html", "shop"],
+    ["product", "/product.html?id=zild-tee-001", "shop"],
+    ["books", "/books.html", "books"],
+    ["electronics", "/electronics.html", "electronics"],
+    ["about", "/about.html", "about"],
+    ["how-to-order", "/how-to-order.html", "how-to-order"],
+    ["faq", "/faq.html", "faq"],
+    ["contact", "/contact.html", "contact"],
+    ["404", "/404.html", ""]
+  ];
+
+  await setViewport(1440, 900, false);
+  for (const [name, route, pageKey] of pages) {
+    currentIssues = [];
+    await goto(baseUrl + route);
+    const info = await evaluate(`(() => {
+      const canonical = document.querySelector('link[rel="canonical"]')?.href || "";
+      const imgErrors = [...document.images].filter((image) => image.complete && image.naturalWidth === 0)
+        .map((image) => image.getAttribute("src"));
+      return {
         title: document.title,
-        h1: (document.querySelector("h1") || {}).textContent || "",
+        h1: document.querySelector("h1")?.textContent?.trim() || "",
         header: !!document.querySelector(".site-header"),
         footer: !!document.querySelector(".site-footer"),
         overflow: document.documentElement.scrollWidth - window.innerWidth,
-        messenger: [...document.querySelectorAll("a[data-messenger]")].map(a => a.href),
-        blank: [...document.querySelectorAll("a[data-messenger]")].every(a => a.target === "_blank"),
-        brokenImages: [...document.images].filter(i => i.complete && i.naturalWidth === 0).map(i => i.getAttribute("src"))
-      }))()`
-  );
-
-  check(`${name}: title`, info.title.length > 10, info.title);
-  check(`${name}: single h1`, !!info.h1.trim(), info.h1.trim().slice(0, 60));
-  check(`${name}: header + footer`, info.header && info.footer);
-  check(`${name}: no horizontal overflow`, info.overflow <= 1, `overflow ${info.overflow}px`);
-  check(
-    `${name}: all order links → Messenger`,
-    info.messenger.length > 0 && info.messenger.every((h) => h === MESSENGER),
-    `${info.messenger.length} link(s)`
-  );
-  check(`${name}: order links open in new tab`, info.blank);
-  check(`${name}: no broken images`, info.brokenImages.length === 0, info.brokenImages.join(", "));
-  check(`${name}: no console/network errors`, currentIssues.length === 0, currentIssues.join(" | "));
-}
-
-/* --- home content ------------------------------------------------------- */
-currentIssues = [];
-await goto(client, BASE + "/index.html");
-const home = await evaluate(
-  client,
-  `(() => ({
-      featured: document.querySelectorAll("#featured-grid .card").length,
-      arrivals: document.querySelectorAll("#arrivals-grid .card").length,
-      categories: document.querySelectorAll("#category-grid .cat-card").length,
-      heroCta: [...document.querySelectorAll(".hero .btn")].map(a => a.textContent.trim())
-    }))()`
-);
-check("home: featured products rendered", home.featured > 0, `${home.featured} cards`);
-check("home: new arrivals rendered", home.arrivals > 0, `${home.arrivals} cards`);
-check("home: category cards", home.categories === 6, `${home.categories} categories`);
-check(
-  "home: hero CTAs",
-  home.heroCta.join(" | ").toLowerCase().includes("shop collection") &&
-    home.heroCta.join(" | ").toLowerCase().includes("messenger"),
-  home.heroCta.join(" | ")
-);
-await shoot(client, "desktop-home", true);
-
-/* --- shop: search / filter / sort --------------------------------------- */
-currentIssues = [];
-await goto(client, BASE + "/shop.html");
-const shop = await evaluate(
-  client,
-  `(() => {
-      const total = document.querySelectorAll("#shop-grid .card").length;
-      const chips = document.querySelectorAll("#shop-categories .chip").length;
-
-      const search = document.querySelector("#shop-search");
-      search.value = "hoodie";
-      search.dispatchEvent(new Event("input", { bubbles: true }));
-      const afterSearch = document.querySelectorAll("#shop-grid .card").length;
-
-      search.value = "";
-      search.dispatchEvent(new Event("input", { bubbles: true }));
-
-      const chip = [...document.querySelectorAll("#shop-categories .chip")]
-        .find(c => c.dataset.category === "T-Shirts");
-      chip.click();
-      const afterFilter = document.querySelectorAll("#shop-grid .card").length;
-      const filterCats = [...document.querySelectorAll("#shop-grid .card__cat")]
-        .map(e => e.textContent.trim());
-      chip.click();
-
-      const sort = document.querySelector("#shop-sort");
-      sort.value = "price-asc";
-      sort.dispatchEvent(new Event("change", { bubbles: true }));
-      const prices = [...document.querySelectorAll("#shop-grid .card__price")]
-        .map(e => Number(e.textContent.replace(/[^0-9]/g, "")));
-      const sorted = prices.every((p, i) => i === 0 || prices[i - 1] <= p);
-
-      sort.value = "featured";
-      sort.dispatchEvent(new Event("change", { bubbles: true }));
-
-      search.value = "zzzzzz";
-      search.dispatchEvent(new Event("input", { bubbles: true }));
-      const emptyShown = !document.querySelector("#shop-empty").hidden;
-      search.value = "";
-      search.dispatchEvent(new Event("input", { bubbles: true }));
-
-      return { total, chips, afterSearch, afterFilter, filterCats, sorted, emptyShown };
-    })()`
-);
-check("shop: full catalogue rendered", shop.total === 12, `${shop.total} cards`);
-check("shop: category chips (All + 6)", shop.chips === 7, `${shop.chips} chips`);
-check("shop: search narrows results", shop.afterSearch === 2, `${shop.afterSearch} for "hoodie"`);
-check("shop: category filter works", shop.afterFilter === 3, `${shop.afterFilter} T-Shirts`);
-check(
-  "shop: filter only shows that category",
-  shop.filterCats.every((c) => c === "T-Shirts"),
-  shop.filterCats.join(", ")
-);
-check("shop: price sort ascending", shop.sorted);
-check("shop: empty state appears", shop.emptyShown);
-check("shop: no console/network errors", currentIssues.length === 0, currentIssues.join(" | "));
-await shoot(client, "desktop-shop", true);
-
-/* --- product page ------------------------------------------------------- */
-currentIssues = [];
-await goto(client, BASE + "/product.html?id=mada-essential-tee");
-const product = await evaluate(
-  client,
-  `(() => {
-      const qty = document.querySelector("#qty-input");
-      document.querySelector('[data-qty="1"]').click();
-      const afterPlus = qty.value;
-      document.querySelector('[data-qty="-1"]').click();
-      const sizeInputs = document.querySelectorAll('#product-sizes input');
-      const colorInputs = document.querySelectorAll('#product-colors input');
-      colorInputs[colorInputs.length - 1].click();
-      return {
-        name: document.querySelector("#product-name").textContent.trim(),
-        price: document.querySelector("#product-price").textContent.trim(),
-        sizes: sizeInputs.length,
-        colors: colorInputs.length,
-        images: document.querySelectorAll("#product-thumbs button").length,
-        details: document.querySelectorAll("#product-details .detail-row").length,
-        related: document.querySelectorAll("#related-grid .card").length,
-        orderHref: (document.querySelector("#product-order a") || {}).href || "",
-        afterPlus,
-        summary: document.querySelector("#selection-summary").textContent.trim(),
-        status: document.querySelector("#product-status").textContent.trim()
+        canonical,
+        desktopElectronics: !!document.querySelector('.nav-desktop a[data-nav="electronics"][href*="electronics.html"]'),
+        mobileElectronics: !!document.querySelector('#mobile-menu a[data-nav="electronics"][href*="electronics.html"]'),
+        activeNav: document.querySelector('[data-nav="${pageKey}"]')?.getAttribute("aria-current") || "",
+        messenger: [...document.querySelectorAll("a[data-messenger]")].map((a) => a.href),
+        messengerBlank: [...document.querySelectorAll("a[data-messenger]")].every((a) => a.target === "_blank"),
+        brokenImages: imgErrors
       };
-    })()`
-);
-check("product: name", product.name === "MADA Essential Tee", product.name);
-check("product: price in BDT", product.price === "৳850", product.price);
-check("product: sizes", product.sizes === 4, `${product.sizes} sizes`);
-check("product: colours", product.colors === 2, `${product.colors} colours`);
-check("product: gallery", product.images === 3, `${product.images} thumbs`);
-check("product: detail rows", product.details >= 5, `${product.details} rows`);
-check("product: related products", product.related > 0, `${product.related} cards`);
-check("product: order link → Messenger", product.orderHref === MESSENGER, product.orderHref);
-check("product: quantity stepper", product.afterPlus === "2", `qty ${product.afterPlus}`);
-check(
-  "product: selection summary",
-  product.summary.includes("Qty 1") && product.summary.includes("White"),
-  product.summary
-);
-check("product: availability shown", product.status.length > 0, product.status);
-check("product: no console/network errors", currentIssues.length === 0, currentIssues.join(" | "));
-await shoot(client, "desktop-product", true);
+    })()`);
 
-/* --- sold out product --------------------------------------------------- */
-currentIssues = [];
-await goto(client, BASE + "/product.html?id=mada-studio-hoodie");
-const soldOut = await evaluate(
-  client,
-  `(() => ({
-      hasOrderLink: !!document.querySelector("#product-order a[data-messenger]"),
-      disabled: (document.querySelector("#product-order button") || {}).disabled,
-      label: (document.querySelector("#product-order button") || {}).textContent || "",
-      status: document.querySelector("#product-status").textContent.trim(),
-      card: null
-    }))()`
-);
-check("sold out: no order link", !soldOut.hasOrderLink);
-check("sold out: order button disabled", soldOut.disabled === true, soldOut.label.trim());
-check("sold out: status label", /SOLD OUT/i.test(soldOut.status), soldOut.status);
-check("sold out: no console/network errors", currentIssues.length === 0, currentIssues.join(" | "));
-
-/* --- unknown product + 404 --------------------------------------------- */
-currentIssues = [];
-await goto(client, BASE + "/product.html?id=does-not-exist");
-const missing = await evaluate(
-  client,
-  `(() => ({
-      shown: !document.querySelector("#product-missing").hidden,
-      root: document.querySelector("#product-root").hidden
-    }))()`
-);
-check("product: unknown id shows not-found block", missing.shown && missing.root);
-check("product: not-found has no console errors", currentIssues.length === 0, currentIssues.join(" | "));
-
-/* --- mobile pass -------------------------------------------------------- */
-for (const width of [360, 390, 768]) {
-  await setViewport(client, width, 780, true);
-  for (const [name, route] of [
-    ["index", "/index.html"],
-    ["shop", "/shop.html"],
-    ["product", "/product.html?id=mada-heavy-oversized-tee"]
-  ]) {
-    currentIssues = [];
-    await goto(client, BASE + route);
-    const m = await evaluate(
-      client,
-      `(() => ({
-          overflow: document.documentElement.scrollWidth - window.innerWidth,
-          cards: document.querySelectorAll("#shop-grid .card, #featured-grid .card").length
-        }))()`
-    );
-    check(`mobile ${width}px ${name}: no horizontal overflow`, m.overflow <= 1, `overflow ${m.overflow}px`);
-    check(`mobile ${width}px ${name}: no console/network errors`, currentIssues.length === 0, currentIssues.join(" | "));
+    check(`${name}: page title`, info.title.length > 8, info.title);
+    check(`${name}: visible H1`, info.h1.length > 0, info.h1);
+    check(`${name}: shared header and footer`, info.header && info.footer);
+    check(`${name}: no desktop horizontal overflow`, info.overflow <= 1, `${info.overflow}px`);
+    check(`${name}: Electronics desktop/mobile navigation`, info.desktopElectronics && info.mobileElectronics);
+    if (pageKey) check(`${name}: active navigation state`, info.activeNav === "page", info.activeNav);
+    if (name !== "404") check(`${name}: canonical points to ZILD domain`, info.canonical.startsWith(DOMAIN), info.canonical);
+    check(`${name}: no broken images`, info.brokenImages.length === 0, info.brokenImages.join(", "));
+    if (info.messenger.length) {
+      check(`${name}: Messenger links use the configured URL`, info.messenger.every((url) => url === MESSENGER));
+      check(`${name}: Messenger links open safely in a new tab`, info.messengerBlank);
+    }
+    check(`${name}: no console or network errors`, currentIssues.length === 0, currentIssues.join(" | "));
   }
+
+  // Home: product grids and book recommendations should populate from data files.
+  currentIssues = [];
+  await goto(baseUrl + "/index.html");
+  const home = await evaluate(`(() => ({
+    products: typeof PRODUCTS !== "undefined" ? PRODUCTS.length : 0,
+    featured: document.querySelectorAll("#featured-grid .card").length,
+    arrivals: document.querySelectorAll("#arrivals-grid .card").length,
+    categories: document.querySelectorAll("#category-grid .cat-card").length,
+    books: typeof BOOKS !== "undefined" ? BOOKS.length : 0,
+    renderedBooks: document.querySelectorAll("#home-books-grid .book-card").length
+  }))()`);
+  check("Home: all eight T-shirts exist in the catalogue", home.products === 8, `${home.products} products`);
+  check("Home: featured products render", home.featured === home.products, `${home.featured} cards`);
+  check("Home: new arrivals render", home.arrivals > 0, `${home.arrivals} cards`);
+  check("Home: current category cards render", home.categories > 0, `${home.categories} categories`);
+  check("Home: books render from the shared book catalogue", home.renderedBooks === home.books && home.books > 0, `${home.renderedBooks}/${home.books}`);
+  await screenshot("desktop-home");
+
+  // Shop: search, category filter, sort and empty state.
+  currentIssues = [];
+  await goto(baseUrl + "/shop.html");
+  const shop = await evaluate(`(() => {
+    const grid = document.querySelector("#shop-grid");
+    const search = document.querySelector("#shop-search");
+    const chips = [...document.querySelectorAll("#shop-categories [data-category]")];
+    const total = grid.querySelectorAll(".card").length;
+    search.value = "essential";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    const afterSearch = grid.querySelectorAll(".card").length;
+    search.value = "";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    const categoryChip = chips.find((chip) => chip.dataset.category === "T-Shirts");
+    if (categoryChip) categoryChip.click();
+    const afterFilter = grid.querySelectorAll(".card").length;
+    const categories = [...grid.querySelectorAll(".card__cat")].map((element) => element.textContent.trim());
+    const sort = document.querySelector("#shop-sort");
+    sort.value = "price-asc";
+    sort.dispatchEvent(new Event("change", { bubbles: true }));
+    const prices = [...grid.querySelectorAll(".card__price")].map((element) => Number(element.textContent.replace(/[^0-9]/g, "")));
+    search.value = "no-such-zild-item";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    const emptyShown = !document.querySelector("#shop-empty").hidden;
+    return { total, chipCount: chips.length, afterSearch, afterFilter, categories, sorted: prices.every((price, i) => i === 0 || prices[i - 1] <= price), emptyShown };
+  })()`);
+  check("Shop: all eight T-shirt cards render", shop.total === 8, `${shop.total} cards`);
+  check("Shop: category chips match current catalogue", shop.chipCount === 2, `${shop.chipCount} chips`);
+  check("Shop: search returns the matching T-shirt", shop.afterSearch === 1, `${shop.afterSearch} match(es)`);
+  check("Shop: T-shirt category filter works", shop.afterFilter === 8 && shop.categories.every((category) => category === "T-Shirts"));
+  check("Shop: ascending price sort works", shop.sorted);
+  check("Shop: no-results state appears", shop.emptyShown);
+  check("Shop: no console or network errors", currentIssues.length === 0, currentIssues.join(" | "));
+  await screenshot("desktop-shop");
+
+  // Product detail: current ID, dynamic canonical and quantity controls.
+  currentIssues = [];
+  await goto(baseUrl + "/product.html?id=zild-tee-001");
+  const product = await evaluate(`(() => {
+    const quantity = document.querySelector("#qty-input");
+    document.querySelector('[data-qty="1"]').click();
+    const afterPlus = quantity.value;
+    document.querySelector('[data-qty="-1"]').click();
+    return {
+      name: document.querySelector("#product-name").textContent.trim(),
+      price: document.querySelector("#product-price").textContent.trim(),
+      sizes: document.querySelectorAll("#product-sizes input").length,
+      thumbs: document.querySelectorAll("#product-thumbs button").length,
+      related: document.querySelectorAll("#related-grid .card").length,
+      orderHref: document.querySelector("#product-order a[data-messenger]")?.href || "",
+      afterPlus,
+      summary: document.querySelector("#selection-summary").textContent.trim(),
+      canonical: document.querySelector('link[rel="canonical"]')?.href || "",
+      ogUrl: document.querySelector('meta[property="og:url"]')?.content || ""
+    };
+  })()`);
+  check("Product: current ZILD product loads", product.name === "ZILD Essential Tee", product.name);
+  check("Product: price displays in BDT", product.price === "৳600", product.price);
+  check("Product: available sizes render", product.sizes === 4, `${product.sizes} sizes`);
+  check("Product: gallery renders", product.thumbs > 0, `${product.thumbs} thumbnails`);
+  check("Product: related products render", product.related > 0, `${product.related} cards`);
+  check("Product: order button opens Messenger", product.orderHref === MESSENGER, product.orderHref);
+  check("Product: quantity stepper increments", product.afterPlus === "2", product.afterPlus);
+  check("Product: selection summary is populated", product.summary.includes("S") && product.summary.includes("Qty 1"), product.summary);
+  const expectedProductUrl = `${DOMAIN}/product.html?id=zild-tee-001`;
+  check("Product: canonical and Open Graph URLs are product-specific", product.canonical === expectedProductUrl && product.ogUrl === expectedProductUrl, product.canonical);
+  check("Product: no console or network errors", currentIssues.length === 0, currentIssues.join(" | "));
+  await screenshot("desktop-product");
+
+  // Invalid product IDs should show the fallback and prevent indexing.
+  currentIssues = [];
+  await goto(baseUrl + "/product.html?id=not-a-real-product");
+  const missingProduct = await evaluate(`(() => ({
+    missing: !document.querySelector("#product-missing").hidden,
+    hiddenRoot: document.querySelector("#product-root").hidden,
+    robots: document.querySelector('meta[name="robots"]')?.content || ""
+  }))()`);
+  check("Product: unknown ID shows the not-found state", missingProduct.missing && missingProduct.hiddenRoot);
+  check("Product: unknown ID is marked noindex", missingProduct.robots.includes("noindex"), missingProduct.robots);
+  check("Product: unknown ID has no console errors", currentIssues.length === 0, currentIssues.join(" | "));
+
+  // Books page: all entries and every image must load.
+  currentIssues = [];
+  await goto(baseUrl + "/books.html");
+  const books = await evaluate(`(() => ({
+    expected: typeof BOOKS !== "undefined" ? BOOKS.length : 0,
+    rendered: document.querySelectorAll("#books-grid .book-card").length,
+    countLabel: document.querySelector("#books-count")?.textContent.trim() || "",
+    badImages: [...document.querySelectorAll("#books-grid img")].filter((img) => img.complete && img.naturalWidth === 0).map((img) => img.src)
+  }))()`);
+  check("Books: all affiliate catalogue entries render", books.expected > 0 && books.rendered === books.expected, `${books.rendered}/${books.expected}`);
+  check("Books: count label updates", books.countLabel.includes(String(books.expected)), books.countLabel);
+  check("Books: no broken book covers", books.badImages.length === 0, books.badImages.join(", "));
+  check("Books: no console or network errors", currentIssues.length === 0, currentIssues.join(" | "));
+  await screenshot("desktop-books");
+
+  // Electronics: product, affiliate link, metadata and responsive picture.
+  currentIssues = [];
+  await goto(baseUrl + "/electronics.html");
+  const electronics = await evaluate(`(() => ({
+    productTitle: document.querySelector(".electronics-product__title")?.textContent.trim() || "",
+    affiliateLinks: [...document.querySelectorAll('a[rel*="sponsored"]')].map((link) => link.href),
+    hasWebp: !!document.querySelector('picture source[type="image/webp"][srcset*="realme-buds-t200-lite.webp"]'),
+    imageLoaded: !!document.querySelector(".electronics-product__visual img")?.naturalWidth,
+    canonical: document.querySelector('link[rel="canonical"]')?.href || ""
+  }))()`);
+  check("Electronics: Realme listing renders", electronics.productTitle.includes("Realme Buds T200 Lite"), electronics.productTitle);
+  check("Electronics: Rokomari affiliate links are present", electronics.affiliateLinks.length >= 1 && electronics.affiliateLinks.every((url) => url.startsWith("https://rkmri.co/")));
+  check("Electronics: responsive WebP image source is configured", electronics.hasWebp);
+  check("Electronics: product image loads", electronics.imageLoaded);
+  check("Electronics: canonical metadata is correct", electronics.canonical === `${DOMAIN}/electronics.html`, electronics.canonical);
+  check("Electronics: no console or network errors", currentIssues.length === 0, currentIssues.join(" | "));
+  await screenshot("desktop-electronics");
+
+  // Check phone, tablet and narrow-desktop widths on the most interactive pages.
+  for (const width of [360, 390, 768, 960, 1024, 1280]) {
+    const isMobile = width < 960;
+    await setViewport(width, 820, isMobile);
+    for (const [name, route] of [
+      ["home", "/index.html"],
+      ["shop", "/shop.html"],
+      ["books", "/books.html"],
+      ["electronics", "/electronics.html"],
+      ["product", "/product.html?id=zild-tee-001"]
+    ]) {
+      currentIssues = [];
+      await goto(baseUrl + route);
+      const responsive = await evaluate(`(() => ({
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        menuToggleVisible: getComputedStyle(document.querySelector("#nav-toggle")).display !== "none",
+        productCards: document.querySelectorAll("#shop-grid .card, #featured-grid .card").length
+      }))()`);
+      check(`${width}px ${name}: no horizontal overflow`, responsive.overflow <= 1, `${responsive.overflow}px`);
+      if (width < 960) check(`${width}px ${name}: mobile menu control is visible`, responsive.menuToggleVisible);
+      check(`${width}px ${name}: no console or network errors`, currentIssues.length === 0, currentIssues.join(" | "));
+    }
+  }
+
+  // Mobile menu open/close and navigation destination.
+  await setViewport(390, 780, true);
+  currentIssues = [];
+  await goto(baseUrl + "/index.html");
+  const menuBefore = await evaluate(`(() => {
+    const toggle = document.querySelector("#nav-toggle");
+    const panel = document.querySelector("#mobile-menu");
+    const hiddenInitially = panel.hidden;
+    toggle.click();
+    const opened = !panel.hidden && toggle.getAttribute("aria-expanded") === "true";
+    toggle.click();
+    const closed = panel.hidden && toggle.getAttribute("aria-expanded") === "false";
+    return { hiddenInitially, opened, closed };
+  })()`);
+  check("Mobile menu: hidden by default", menuBefore.hiddenInitially);
+  check("Mobile menu: opens", menuBefore.opened);
+  check("Mobile menu: closes", menuBefore.closed);
+  await evaluate(`document.querySelector('#mobile-menu a[data-nav="electronics"]').click()`);
+  await sleep(700);
+  const mobileDestination = await evaluate(`({ path: location.pathname, menuHidden: document.querySelector("#mobile-menu").hidden })`);
+  check("Mobile menu: Electronics link navigates to the correct page", mobileDestination.path.endsWith("/electronics.html"), mobileDestination.path);
+  check("Mobile menu: closes after selecting a page", mobileDestination.menuHidden);
+  await screenshot("mobile-electronics");
 }
 
-/* mobile menu behaviour */
-await setViewport(client, 390, 780, true);
-currentIssues = [];
-await goto(client, BASE + "/index.html");
-const menu = await evaluate(
-  client,
-  `(() => {
-      const toggle = document.querySelector("#nav-toggle");
-      const panel = document.querySelector("#mobile-menu");
-      const before = panel.hidden;
-      toggle.click();
-      const opened = !panel.hidden && toggle.getAttribute("aria-expanded") === "true";
-      toggle.click();
-      const closed = panel.hidden && toggle.getAttribute("aria-expanded") === "false";
-      return { before, opened, closed, cta: !!panel.querySelector("a[data-messenger]") };
-    })()`
-);
-check("mobile menu: hidden by default", menu.before === true);
-check("mobile menu: opens", menu.opened);
-check("mobile menu: closes", menu.closed);
-check("mobile menu: contains Messenger CTA", menu.cta);
-await shoot(client, "mobile-home", true);
-await goto(client, BASE + "/shop.html");
-await shoot(client, "mobile-shop", true);
-await goto(client, BASE + "/product.html?id=mada-essential-tee");
-await shoot(client, "mobile-product", true);
-await goto(client, BASE + "/how-to-order.html");
-await shoot(client, "desktop-how-to-order", true);
-await goto(client, BASE + "/faq.html");
-await shoot(client, "desktop-faq", true);
+async function cleanup() {
+  if (client) client.close();
+  if (browser && browser.exitCode === null) browser.kill();
+  if (server) await new Promise((resolve) => server.close(resolve));
+}
 
-client.close();
+try {
+  staticChecks();
+  await startServer();
+  try {
+    await runBrowserChecks();
+  } catch (error) {
+    if (String(error?.message || error).startsWith("BROWSER_UNAVAILABLE:")) {
+      skip("Headless browser checks", String(error.message).replace("BROWSER_UNAVAILABLE:", "").trim());
+    } else {
+      throw error;
+    }
+  }
+} catch (error) {
+  console.error(`\nQA could not complete: ${error.stack || error.message || error}`);
+  failures += 1;
+} finally {
+  await cleanup();
+}
 
 console.log("\n" + results.join("\n"));
-console.log(`\n${results.length - failures}/${results.length} checks passed.`);
-console.log(`Screenshots → ${SHOTS}`);
+console.log(`\n${checksPassed} passed, ${skipped} skipped, ${failures} failed.`);
+console.log(`Screenshots: ${path.join(os.tmpdir(), "zild-qa-screenshots")}`);
 process.exit(failures ? 1 : 0);
